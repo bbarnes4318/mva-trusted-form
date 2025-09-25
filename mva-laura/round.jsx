@@ -90,6 +90,9 @@ export default function RoundupLandingPage() {
     lastName: "",
     phone: "",
     email: "",
+    gender: "",
+    zip: "",
+    xxTrustedFormCertUrl: "",
     contactTime: "Anytime",
     notes: "",
     website_url: "", // honeypot
@@ -108,6 +111,34 @@ export default function RoundupLandingPage() {
       localStorage.setItem("roundup-intake", JSON.stringify(form));
     } catch (e) {}
   }, [form]);
+
+  // Load TrustedForm certificate and capture via global callback
+  useEffect(() => {
+    try {
+      // Define the callback for TrustedForm script
+      window.trustedFormCertUrlCallback = function (certificateUrl) {
+        setForm((f) => ({ ...f, xxTrustedFormCertUrl: certificateUrl || "" }));
+      };
+
+      const field = 'xxTrustedFormCertUrl';
+      const provideReferrer = false;
+      const invertFieldSensitivity = false;
+      const tf = document.createElement('script');
+      tf.type = 'text/javascript';
+      tf.async = true;
+      tf.src = 'https://api.trustedform.com/trustedform.js?provide_referrer=' + encodeURIComponent(provideReferrer) + '&field=' + encodeURIComponent(field) + '&l=' + (Date.now() + Math.random()) + '&invert_field_sensitivity=' + encodeURIComponent(invertFieldSensitivity);
+      const s = document.getElementsByTagName('script')[0];
+      s.parentNode.insertBefore(tf, s);
+    } catch (e) {
+      // no-op
+    }
+
+    return () => {
+      try {
+        delete window.trustedFormCertUrlCallback;
+      } catch (e) {}
+    };
+  }, []);
 
   const progress = useMemo(() => {
     const map = { 1: 16, 2: 32, 3: 48, 4: 64, 5: 80, 6: 100 };
@@ -380,6 +411,16 @@ export default function RoundupLandingPage() {
                 <input className="w-full p-2 rounded text-black" value={form.email} onChange={(e) => update({ email: e.target.value })} placeholder="you@domain.com" />
                 {errors.email && <p className="text-rose-300 text-xs">{errors.email}</p>}
 
+                <label className="text-sm block mt-2">Gender</label>
+                <select className="w-full p-2 rounded text-black" value={form.gender} onChange={(e) => update({ gender: e.target.value })}>
+                  <option value="">Prefer not to say</option>
+                  <option value="Male">Male</option>
+                  <option value="Female">Female</option>
+                </select>
+
+                <label className="text-sm block mt-2">ZIP</label>
+                <input className="w-full p-2 rounded text-black" value={form.zip} onChange={(e) => update({ zip: e.target.value })} placeholder="12345" />
+
                 <label className="block mt-4 mb-2 text-xs">
                   <input type="checkbox" checked={form.consent} onChange={(e) => update({ consent: e.target.checked })} className="mr-2" />
                   By submitting you agree to be contacted by phone, SMS, and email by participating law firms and their agents. Consent is not required to receive services. Message/data rates may apply.
@@ -441,6 +482,8 @@ export default function RoundupLandingPage() {
             )}
           </AnimatePresence>
         </form>
+        {/* Hidden TrustedForm input for compatibility with the script */}
+        <input type="hidden" id="xxTrustedFormCertUrl" name="xxTrustedFormCertUrl" value={form.xxTrustedFormCertUrl} readOnly />
 
         <footer className="mt-8 text-xs text-white/70">
           <p><strong>Disclosures:</strong> This is attorney advertising. Submitting information does not create an attorney-client relationship. Past results do not guarantee similar outcomes. If you cannot be assisted, we may refer you to another firm.</p>

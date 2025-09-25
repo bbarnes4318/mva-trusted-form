@@ -5,6 +5,7 @@ const bodyParser = require('body-parser');
 const axios = require('axios');
 const http = require('http');
 const path = require('path'); // Added for serving static files
+const { HttpsProxyAgent } = require('https-proxy-agent');
 
 // Load sheets module AFTER dotenv config
 const { getSheetsClient, getSpreadsheet, ensureSheetAndHeaders, appendRowToSheet } = require('./sheets');
@@ -24,29 +25,127 @@ app.use((req, res, next) => {
   }
 });
 
+// Format US phone into E.164 (+1XXXXXXXXXX). Falls back to empty if invalid.
+function formatE164US(input) {
+  if (!input) return '';
+  const digits = String(input).replace(/\D+/g, '');
+  let num = digits;
+  if (digits.length === 11 && digits.startsWith('1')) {
+    num = digits.slice(1);
+  }
+  if (num.length === 10) {
+    return `+1${num}`;
+  }
+  if (digits.length === 10) {
+    return `+1${digits}`;
+  }
+  if (digits.length === 11 && digits.startsWith('1')) {
+    return `+${digits}`;
+  }
+  // Already looks like +E.164
+  if (/^\+\d{10,15}$/.test(String(input))) return String(input);
+  return '';
+}
+
+function buildDataImpulseHttpsAgentForStateName(stateName) {
+  try {
+    const suffix = stateName ? `;state.${stateName}` : '';
+    const user = `${DATAIMPULSE_FIXED_USER_BASE}${suffix}`;
+    const proxyUrl = `https://${encodeURIComponent(user)}:${encodeURIComponent(DATAIMPULSE_PASS)}@${DATAIMPULSE_HOST}:${DATAIMPULSE_PORT}`;
+    return new HttpsProxyAgent(proxyUrl);
+  } catch (e) {
+    return null;
+  }
+}
+
+async function postToTrackDrive(cleanPayload, inputState) {
+  const stateCode = (inputState?.code || '').toUpperCase();
+  const stateName = inputState?.name || '';
+
+  // Posting condition: only when gender is Male or not provided
+  const g = (cleanPayload.gender || '').toString().trim().toLowerCase();
+  if (g === 'female') {
+    console.log('[trackdrive] Skipping POST: gender is Female');
+    return { posted: false, skipped: true, reason: 'gender_female' };
+  }
+
+  const firstName = cleanPayload.first_name || cleanPayload.firstName || 'Prospect';
+  const lastName = cleanPayload.last_name || cleanPayload.lastName || 'User';
+  const email = cleanPayload.email || 'lead@fairwreck.com';
+  const phoneRaw = cleanPayload.caller_id || cleanPayload.phone || '';
+  const callerId = formatE164US(phoneRaw);
+  const zip = cleanPayload.zip || cleanPayload.postal_code || cleanPayload.postcode || '';
+  const trustedForm = cleanPayload.trusted_form_cert_url || cleanPayload.xxTrustedFormCertUrl || '';
+
+  const body = {
+    lead_token: TRACKDRIVE_LEAD_TOKEN,
+    traffic_source_id: TRACKDRIVE_TRAFFIC_SOURCE_ID,
+    caller_id: callerId,
+    first_name: firstName,
+    last_name: lastName,
+    email,
+    state: stateCode || '',
+    zip: zip || '',
+    trusted_form_cert_url: trustedForm || '',
+    tcpa_opt_in: 'true'
+  };
+
+  const params = new URLSearchParams(body).toString();
+  const httpsAgent = buildDataImpulseHttpsAgentForStateName(stateName);
+
+  const headers = {
+    'Content-Type': 'application/x-www-form-urlencoded',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+  };
+
+  try {
+    const resp = await axios.post(TRACKDRIVE_API_URL, params, {
+      headers,
+      httpsAgent,
+      timeout: 15000,
+      validateStatus: () => true
+    });
+    console.log('[trackdrive] Response:', resp.status, resp.data);
+    const ok = resp.status >= 200 && resp.status < 300;
+    return { posted: ok, skipped: false, status: resp.status, data: resp.data };
+  } catch (err) {
+    console.error('[trackdrive] Error:', err?.message || err);
+    return { posted: false, skipped: false, error: err?.message || String(err) };
+  }
+}
+
 app.use(bodyParser.json({ limit: '1mb' }));
 app.use(bodyParser.urlencoded({ extended: true, limit: '1mb' }));
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 5000;
-const SHEET_TITLE = 'fe'; // Changed to 'fe' for final expense insurance
+const SHEET_TITLE = 'mva';
 
 // Remove TrackDrive API configuration since we don't need it
-// const TRACKDRIVE_API_URL = 'https://ramonmarquez.trackdrive.com/api/v1/leads';
-// const LEAD_TOKEN = '74aae788dcb64a4c8c5328176bb6403a';
+// TrackDrive API configuration
+const TRACKDRIVE_API_URL = 'https://ramonmarquez.trackdrive.com/api/v1/leads';
+const TRACKDRIVE_LEAD_TOKEN = '415b5623249a4032a5c85c83d216b758';
+const TRACKDRIVE_TRAFFIC_SOURCE_ID = '1008';
 
-// Updated headers for Google Sheets - exact fields from the final expense insurance form
-// NOTE: Added minimal IP geolocation fields to verify state matching without requiring ZIP
+// DataImpulse proxy credentials (per spec)
+const DATAIMPULSE_FIXED_USER_BASE = 'b31f50d644ecaffc2993__cr.us';
+const DATAIMPULSE_HOST = 'gw.dataimpulse.com';
+const DATAIMPULSE_PORT = 823;
+const DATAIMPULSE_PASS = '8cd531d71ea28e4f';
+
+// Updated headers for Google Sheets - exact order for the 'mva' sheet
+// Core buyer fields first, then metadata and IP check
 const HEADERS = [
-  'full_name',
-  'phone',
+  'first_name',
+  'last_name',
+  'caller_id',
   'email',
-  'gender',
-  'date_of_birth',
   'state',
-  'tcpa_consent_given',
-  'xxTrustedFormCertUrl',
+  'zip',
+  'trusted_form_cert_url',
+  'tcpa_opt_in',
+  'gender',
   'timestamp',
-  // appended fields (safe to add — older rows will be blank)
+  // IP metadata
   'ip_masked',
   'ip_source',
   'ip_region_code',
@@ -55,18 +154,8 @@ const HEADERS = [
   'ip_state_match'
 ];
 
-// Field mapping from form to Google Sheets (direct mapping for final expense insurance form)
-const FIELD_MAPPING = {
-  full_name: 'full_name',
-  phone: 'phone',
-  email: 'email',
-  gender: 'gender',
-  date_of_birth: 'date_of_birth',
-  state: 'state',
-  tcpa_consent_given: 'tcpa_consent_given',
-  xxTrustedFormCertUrl: 'xxTrustedFormCertUrl',
-  timestamp: 'timestamp'
-};
+// Field mapping retained for reference (not used directly)
+const FIELD_MAPPING = Object.fromEntries(HEADERS.map(h => [h, h]));
 
 // --- State helpers: accept either full state name (e.g., "California") or code (e.g., "CA") ---
 const STATE_CODE_TO_NAME = {
@@ -339,6 +428,11 @@ app.get('/health', (_req, res) => {
   res.json({ status: 'ok' });
 });
 
+// Serve a simple HTML form that posts to /webhook for quick manual testing
+app.get('/form', (_req, res) => {
+  res.sendFile(path.join(__dirname, 'sample-form.html'));
+});
+
 app.get('/debug/env', (_req, res) => {
   const required = ['GOOGLE_SHEETS_ID','GOOGLE_PROJECT_ID','GOOGLE_CLIENT_EMAIL','GOOGLE_PRIVATE_KEY'];
   const status = {};
@@ -446,27 +540,43 @@ app.post('/webhook', async (req, res) => {
     
     console.log('Cleaned payload:', JSON.stringify(cleanPayload, null, 2));
     
+    // Normalize fields for Google Sheets (ensure exact keys exist)
+    const normalizedState = normalizeState(cleanPayload.state);
+    cleanPayload.first_name = cleanPayload.first_name || cleanPayload.firstName || 'Prospect';
+    cleanPayload.last_name = cleanPayload.last_name || cleanPayload.lastName || 'User';
+    cleanPayload.caller_id = formatE164US(cleanPayload.caller_id || cleanPayload.phone || '');
+    cleanPayload.email = cleanPayload.email || 'lead@fairwreck.com';
+    cleanPayload.state = (normalizedState.code || '').toUpperCase();
+    cleanPayload.zip = cleanPayload.zip || '';
+    cleanPayload.trusted_form_cert_url = cleanPayload.trusted_form_cert_url || cleanPayload.xxTrustedFormCertUrl || '';
+    if (cleanPayload.tcpa_opt_in === undefined) {
+      // default to true per spec
+      cleanPayload.tcpa_opt_in = 'true';
+    } else {
+      cleanPayload.tcpa_opt_in = String(cleanPayload.tcpa_opt_in);
+    }
+    // Ensure timestamp exists
+    cleanPayload.timestamp = cleanPayload.timestamp || new Date().toISOString();
+
     // Build the row for Google Sheets in the exact headers order
     const row = HEADERS.map((key) => {
       let value = cleanPayload[key];
-      
-      // Handle special mappings for Google Sheets
-      if (key === 'xxTrustedFormCertUrl' && !value) {
-        value = cleanPayload.xxTrustedFormCertUrl; // Map Trusted Form field
-      }
-      if (key === 'timestamp' && !value) {
-        value = new Date().toISOString(); // Add current timestamp
-      }
-      if (key === 'tcpa_consent_given' && !value) {
-        value = 'Yes'; // Default value
-      }
-      
+      // Coerce types
       if (typeof value === 'boolean') return value ? 'Yes' : 'No';
       if (value === null || value === undefined) return '';
       return String(value);
     });
 
     console.log('Google Sheets row:', JSON.stringify(row, null, 2));
+
+    // Send to TrackDrive (per posting condition and proxy requirements)
+    let trackdriveResult = null;
+    try {
+      trackdriveResult = await postToTrackDrive(cleanPayload, inputState);
+    } catch (e) {
+      console.error('TrackDrive post exception:', e);
+      trackdriveResult = { posted: false, skipped: false, error: e?.message || String(e) };
+    }
 
     // Send to Google Sheets
     let sheetsSuccess = false;
@@ -510,6 +620,7 @@ app.post('/webhook', async (req, res) => {
       sheets_error: sheetsError ? sheetsError.message : null,
       row_data: row,
       sheet_name: SHEET_TITLE,
+      trackdrive: trackdriveResult,
       ip_check: {
         ip_masked: maskIP(resolvedIp),
         ip_source: ipSource,
